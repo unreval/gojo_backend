@@ -1904,7 +1904,9 @@ def assemble_from_events(
         episode_prompt_text=_format_episode_block(episode_kept, character_id),
         relationship_prompt_text=relationship_text,
         cognitive_prompt_text=_format_plain_block(
-            '【当前认知——结论只表达，未决保持未决】', cog_kept),
+            '【当前认知——心里知道的结论。结论不能被违背或说反；'
+            '怎么表达由你决定，可以绕着说、只漏一点，或者这次先不说。未决保持未决】',
+            cog_kept),
         diary_hint_text=_format_plain_block('', [
             item for item in recall_kept if (item.metadata or {}).get('kind') == 'hint'
         ] + _take('diary')),

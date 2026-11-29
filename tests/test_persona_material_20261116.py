@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
 
 from characters_data._loader import load_canon_lock, load_channel_note, load_core
 from characters_data.gojo.canon_lock import CANON_LOCK
+from character_relations import CHARACTER_RELATIONS
 from characters_data.gojo.channel import CHANNEL_NOTES
 from characters_data.gojo.memories import SEED_MEMORIES
 import fix_character_memory_20261116 as seed_fix
@@ -92,9 +93,35 @@ class PersonaMaterialTests(unittest.TestCase):
         self.assertIn('【基本档案', core)
         self.assertLess(core.index('【身份认知'), core.index('【基本档案'))
         self.assertIn('【身份认知', core[:300])
-        self.assertTrue(core.endswith(KEPT_TAIL))
+        self.assertIn(KEPT_TAIL, core)
+        self.assertLess(core.index(KEPT_TAIL), core.index('【语感参考，不要照抄】'))
+        self.assertNotIn('直接回答对方这次说的话', core)
+        self.assertNotIn('态度复杂', core)
+        self.assertIn('接住不等于有问必答', core)
+        self.assertIn('背景资料和认知结论是你心里知道的，不是要说出口的。', core)
         for removed in REMOVED_FROM_CORE:
             self.assertNotIn(removed, core)
+
+    def test_personal_questions_can_dodge_but_advice_and_her_feelings_stay(self):
+        core = load_core('gojo')['core_prompt']
+        self.assertIn('但她认真或有情绪时，要认真接住她。', core)
+        self.assertIn('问到你本人的私事、心事时不适用这条。', prompt.OUTPUT_SPEC)
+        self.assertIn('先给出【明确且具体】的答案', prompt.OUTPUT_SPEC)
+        self.assertIn('把你的反应说完整', prompt._REPLY_SCOPE_RULES)
+        self.assertNotIn('可以岔开', prompt._REPLY_SCOPE_RULES)
+        relation = CHARACTER_RELATIONS['gojo']['夏油杰']
+        self.assertNotIn('从没放下', relation)
+        self.assertNotIn('最重要的人', relation)
+        self.assertIn('死在你手里', relation)
+        contract = (BACKEND / 'shared_relation_prompt.py').read_text(encoding='utf-8')
+        self.assertIn('也不能把已确认的 yes 改成 no', contract)
+        self.assertIn('可以绕着说、只漏一点，或者这次先不说', contract)
+        reader = (BACKEND / 'cognitive_reader.py').read_text(encoding='utf-8')
+        self.assertNotIn('结论只表达', reader)
+        self.assertIn('可以绕着说、只漏一点，或者这次先不说', reader)
+        layer = (BACKEND / 'context_layer.py').read_text(encoding='utf-8')
+        self.assertNotIn('结论只表达', layer)
+        self.assertIn('可以绕着说、只漏一点，或者这次先不说', layer)
 
     def test_channel_note_follows_canon_lock_inside_the_cached_head(self):
         now = datetime(2026, 10, 1, 5, 30, tzinfo=timezone.utc)
@@ -169,6 +196,12 @@ class PersonaMaterialTests(unittest.TestCase):
         self.assertEqual(len(geto), 1)
         self.assertNotIn('孤独', geto[0][2])
         self.assertNotIn('最深的伤口', geto[0][0])
+        goal = [item for item in SEED_MEMORIES if '真正目标' in item[0]]
+        self.assertEqual(goal, [])
+        stopped = [item for item in SEED_MEMORIES if item[0].startswith('他在东京都立咒术高专当一年级班主任')]
+        self.assertEqual(len(stopped), 1)
+        self.assertEqual(stopped[0][1], '经历')
+        self.assertNotIn('性格', stopped[0][1])
 
     def test_channel_capability_is_assigned_only_in_config(self):
         hits = []

@@ -102,6 +102,7 @@ def _build_meet_line(first_days, bond_count: int, fact_count: int) -> str:
 _COGNITIVE_EXPRESSION_CONTRACT = '''【认知与表达的职责边界：READ → EXPRESS】
 当前/已形成的判断由已有认知状态提供。Generator 只决定语言、语气、情绪表达和句式；
 不得忽略当前判断后重新决定核心关系结论，也不能把已确认的 yes 改成 no，反之亦然。
+结论不能被违背或说反；怎么表达由你决定，可以绕着说、只漏一点，或者这次先不说。
 针对同一具体问题，当前已明确的结论优先于宽泛历史标签；只表达该结论的范围，不外推成别的问题的答案。
 问题仍是 open/unresolved 且没有当前结论时，必须保留未决，不能现场决定 yes/no；
 不能把猜测、预测、便利贴、旧事件或“明天回答”的承诺写成已确定的答案。

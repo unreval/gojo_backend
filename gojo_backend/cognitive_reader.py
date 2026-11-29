@@ -583,8 +583,11 @@ def build_cognitive_prompt_context(user_id, character_id, *, conn=None, query=No
     )
     if not items:
         return ''
-    return '【当前认知——结论只表达，未决保持未决】\n' + '\n'.join(
-        row['text'] for row in items)
+    return (
+        '【当前认知——心里知道的结论。结论不能被违背或说反；'
+        '怎么表达由你决定，可以绕着说、只漏一点，或者这次先不说。未决保持未决】\n'
+        + '\n'.join(row['text'] for row in items)
+    )
 
 
 def _milestone_question_sql_filter():
