@@ -325,9 +325,29 @@ def _score_legacy_recollection(content, category, timestamp, user_message,
 
 
 def _cosine_sim(a, b):
-    """余弦相似度（纯 Python，向量已归一化时等于点积）"""
-    if not a or not b or len(a) != len(b):
+    """余弦相似度。numpy 向量与 list 都可算；已归一化时等于点积。"""
+    if a is None or b is None or len(a) == 0 or len(b) == 0 or len(a) != len(b):
         return 0
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None:
+        try:
+            left = np.asarray(a)
+            right = np.asarray(b)
+            if (
+                left.ndim == 1 and right.ndim == 1
+                and left.shape == right.shape
+                and left.dtype.kind in 'fiu' and right.dtype.kind in 'fiu'
+            ):
+                norm_a = np.linalg.norm(left)
+                norm_b = np.linalg.norm(right)
+                if norm_a == 0 or norm_b == 0:
+                    return 0
+                return float(np.dot(left, right) / (norm_a * norm_b))
+        except (TypeError, ValueError):
+            pass
     dot = sum(x * y for x, y in zip(a, b))
     na = sum(x * x for x in a) ** 0.5
     nb = sum(y * y for y in b) ** 0.5
