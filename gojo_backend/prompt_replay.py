@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""把抓下来的主回复请求重放到中转和官方 Anthropic API。
+"""把抓下来的主回复请求重放到中转和 OpenRouter 的 Anthropic 兼容接口。
 
 粗检查只去掉代码块围栏后看 json.loads、messages、jp/zh 和假名。
 它只是标记，不等于线上的完整校验，也不判断回答对错。
@@ -26,7 +26,39 @@ from ai_client import extract_text, fold_system_into_messages, get_anthropic
 _CAPTURE_NAME = re.compile(r'^\d{8}T\d+_[0-9a-f]{8}\.json$')
 _FENCE = re.compile(r'^```[a-zA-Z0-9_-]*\s*|\s*```$', re.MULTILINE)
 _KANA = re.compile(r'[\u3040-\u309f\u30a0-\u30ff]')
-_GROUPS = ('A', 'B', 'C')
+_OPENROUTER_BASE_URL = 'https://openrouter.ai/api'
+_PROVIDER_LOCK = {'provider': {'only': ['anthropic'], 'allow_fallbacks': False}}
+
+# 再加一组对照时，在这里加一项。认证方式决定用哪把 key，模型名在运行时填入。
+GROUP_SPECS = (
+    {
+        'name': 'A',
+        'label': '中转·按抓取折叠',
+        'base_url': None,
+        'auth': 'anthropic_key',
+        'auth_label': 'x-api-key（ANTHROPIC_KEY）',
+        'fold': True,
+        'lock_provider': False,
+    },
+    {
+        'name': 'B',
+        'label': 'OpenRouter（Anthropic）·折叠',
+        'base_url': _OPENROUTER_BASE_URL,
+        'auth': 'openrouter_bearer',
+        'auth_label': 'Authorization: Bearer（OPENROUTER_API_KEY）',
+        'fold': True,
+        'lock_provider': True,
+    },
+    {
+        'name': 'C',
+        'label': 'OpenRouter（Anthropic）·不折叠',
+        'base_url': _OPENROUTER_BASE_URL,
+        'auth': 'openrouter_bearer',
+        'auth_label': 'Authorization: Bearer（OPENROUTER_API_KEY）',
+        'fold': False,
+        'lock_provider': True,
+    },
+)
 
 
 def rough_check(text):
@@ -70,24 +102,40 @@ def _fold(system, messages, enabled):
         ai_client.FOLD_SYSTEM_INTO_MESSAGES = previous
 
 
-def build_request(capture, group, model):
-    """A/B 按抓取时的折叠和 schema 组请求。C 把人设放回 system。"""
+def resolve_groups(relay_model, openrouter_model):
+    if not (openrouter_model or '').strip():
+        raise SystemExit(
+            '需要 --openrouter-model，例如 anthropic/claude-opus-4.6'
+            '（以 OpenRouter 模型页为准）')
+    resolved = []
+    for spec in GROUP_SPECS:
+        item = dict(spec)
+        if spec['auth'] == 'openrouter_bearer':
+            item['model'] = openrouter_model
+        else:
+            item['model'] = relay_model
+        resolved.append(item)
+    return resolved
+
+
+def build_request(capture, spec):
+    """按这一组的折叠开关和提供方锁定组请求。"""
     system = copy.deepcopy(capture.get('system_blocks'))
     messages = copy.deepcopy(capture.get('messages') or [])
-    if group == 'C':
-        folded_system, folded_messages = system, messages
-    else:
-        folded_system, folded_messages = _fold(
+    if spec['fold']:
+        system, messages = _fold(
             system, messages, bool(capture.get('fold_system_into_messages')))
     payload = {
-        'model': model,
+        'model': spec['model'],
         'max_tokens': capture.get('max_tokens'),
-        'system': folded_system,
-        'messages': folded_messages,
+        'system': system,
+        'messages': messages,
     }
     output_config = capture.get('output_config')
     if output_config:
         payload['output_config'] = copy.deepcopy(output_config)
+    if spec['lock_provider']:
+        payload['extra_body'] = copy.deepcopy(_PROVIDER_LOCK)
     return payload
 
 
@@ -136,6 +184,59 @@ def _usage_value(usage, key):
         return 0
 
 
+def _provider_lock_rejected(exc):
+    status = getattr(exc, 'status_code', None)
+    if status not in (400, 422):
+        return False
+    detail = str(exc).lower()
+    return 'provider' in detail or 'allow_fallbacks' in detail
+
+
+def _json_safe(value):
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return str(value)
+
+
+def _provider_name(response, raw):
+    provider = getattr(response, 'provider', None)
+    if provider is None:
+        extra = getattr(response, '__pydantic_extra__', None)
+        if isinstance(extra, dict):
+            provider = extra.get('provider')
+    if provider is None and raw is not None:
+        headers = getattr(raw, 'headers', None)
+        if headers is not None:
+            for key, value in headers.items():
+                lowered = key.lower()
+                if 'provider' not in lowered:
+                    continue
+                if any(token in lowered for token in (
+                    'key', 'auth', 'token', 'cookie', 'secret',
+                )):
+                    continue
+                provider = value
+                break
+    if provider is None:
+        return None
+    return _json_safe(provider)
+
+
+def _invoke(client, payload):
+    messages = client.messages
+    raw_api = getattr(messages, 'with_raw_response', None)
+    if raw_api is None:
+        response = messages.create(**payload)
+        return response, _provider_name(response, None)
+    raw = raw_api.create(**payload)
+    response = raw.parse()
+    return response, _provider_name(response, raw)
+
+
 def _schema_unsupported(exc):
     detail = str(exc).lower()
     if isinstance(exc, TypeError) and 'output_config' in detail:
@@ -157,15 +258,25 @@ def _model_missing(exc):
 def _call_once(client, payload):
     started = time.perf_counter()
     schema_fallback = False
-    try:
-        response = client.messages.create(**payload)
-    except Exception as exc:
-        if payload.get('output_config') and _schema_unsupported(exc):
-            schema_fallback = True
-            retry = dict(payload)
-            retry.pop('output_config', None)
-            response = client.messages.create(**retry)
-        else:
+    provider_unlocked = False
+    current = dict(payload)
+    while True:
+        try:
+            response, provider = _invoke(client, current)
+            break
+        except Exception as exc:
+            if (not provider_unlocked and current.get('extra_body')
+                    and _provider_lock_rejected(exc)):
+                provider_unlocked = True
+                current = dict(current)
+                current.pop('extra_body', None)
+                continue
+            if (not schema_fallback and current.get('output_config')
+                    and _schema_unsupported(exc)):
+                schema_fallback = True
+                current = dict(current)
+                current.pop('output_config', None)
+                continue
             raise
     elapsed = time.perf_counter() - started
     usage = getattr(response, 'usage', None)
@@ -173,11 +284,13 @@ def _call_once(client, payload):
     return {
         'text': text,
         'response_model': getattr(response, 'model', None),
+        'response_provider': provider,
         'stop_reason': getattr(response, 'stop_reason', None),
         'elapsed_seconds': elapsed,
         'input_tokens': _usage_value(usage, 'input_tokens'),
         'output_tokens': _usage_value(usage, 'output_tokens'),
         'schema_fallback': schema_fallback,
+        'provider_unlocked': provider_unlocked,
         'rough_check': rough_check(text),
         'error': None,
     }
@@ -261,19 +374,49 @@ def _relay_client():
     return get_anthropic()
 
 
-def _official_key():
-    key = (os.environ.get('OFFICIAL_ANTHROPIC_KEY') or '').strip()
+def _display_base_url(spec):
+    if spec.get('base_url'):
+        return spec['base_url']
+    return '（不传，SDK 读取 ANTHROPIC_BASE_URL）'
+
+
+def _openrouter_client(key, base_url=_OPENROUTER_BASE_URL):
+    if not (key or '').strip():
+        raise SystemExit('未提供 OpenRouter API key')
+    client = get_anthropic().with_options(
+        auth_token=key,
+        credentials=None,
+        base_url=base_url,
+    )
+    # copy() 把 api_key=None 当成沿用父客户端，中转 key 会变成 x-api-key。
+    client.api_key = None
+    custom = getattr(client, '_custom_headers', None)
+    if isinstance(custom, dict):
+        for header in list(custom):
+            if header.lower() in ('authorization', 'x-api-key'):
+                custom.pop(header, None)
+    return client
+
+
+def _openrouter_key():
+    key = (os.environ.get('OPENROUTER_API_KEY') or '').strip()
     if key:
         return key
-    key = getpass.getpass('Official Anthropic API key: ').strip()
+    key = getpass.getpass('OpenRouter API key: ').strip()
     if not key:
-        raise SystemExit('未提供官方 API key')
+        raise SystemExit('未提供 OpenRouter API key')
     return key
 
 
-def _official_client(key):
-    return get_anthropic().with_options(
-        api_key=key, base_url='https://api.anthropic.com')
+def _client_for(spec, openrouter_key):
+    if spec['auth'] == 'anthropic_key':
+        client = _relay_client()
+        if spec.get('base_url'):
+            client = client.with_options(base_url=spec['base_url'])
+        return client
+    if spec['auth'] == 'openrouter_bearer':
+        return _openrouter_client(openrouter_key, spec['base_url'])
+    raise SystemExit(f'未知认证方式 {spec["auth"]}')
 
 
 def _confirm(chars, runs, assume_yes):
@@ -316,10 +459,12 @@ def _write_reports(capture, groups, original_raw):
         '```',
         '',
     ]
-    for name in _GROUPS:
+    for name in [spec['name'] for spec in GROUP_SPECS]:
         group = groups[name]
         lines.append(f'## {name} {group["label"]}')
         lines.append('')
+        lines.append(f'- base_url: {group["base_url"]}')
+        lines.append(f'- auth: {group["auth_label"]}')
         lines.append(f'- model: {group["model"]}')
         lines.append(f'- tokens: {group["tokens"]}')
         lines.append('')
@@ -335,9 +480,12 @@ def _write_reports(capture, groups, original_raw):
                 lines.append('')
                 continue
             lines.append(f'- response.model: {item.get("response_model")}')
+            lines.append(f'- 实际提供方: {item.get("response_provider")}')
             lines.append(f'- stop_reason: {item.get("stop_reason")}')
             lines.append(f'- elapsed_seconds: {item.get("elapsed_seconds")}')
             lines.append(f'- schema_fallback: {item.get("schema_fallback")}')
+            if item.get('provider_unlocked'):
+                lines.append('- 未锁定提供方')
             lines.append(f'- rough_check: {json.dumps(item.get("rough_check"), ensure_ascii=False)}')
             lines.append('')
             lines.append('```')
@@ -349,36 +497,29 @@ def _write_reports(capture, groups, original_raw):
     return md_path, json_path
 
 
-def replay_case(path, runs, relay_model, official_model, assume_yes, clients=None):
+def replay_case(path, runs, relay_model, openrouter_model, assume_yes, clients=None):
     document = _load_capture(path)
     relay_name = relay_model or document.get('model')
-    official_name = official_model or document.get('model')
-    payloads = {
-        'A': build_request(document, 'A', relay_name),
-        'B': build_request(document, 'B', official_name),
-        'C': build_request(document, 'C', official_name),
-    }
+    specs = resolve_groups(relay_name, openrouter_model)
+    payloads = {spec['name']: build_request(document, spec) for spec in specs}
     chars = request_chars(payloads['A'])
     if not _confirm(chars, runs, assume_yes):
         return 0
     if clients is None:
-        official_key = _official_key()
+        openrouter_key = _openrouter_key()
         clients = {
-            'A': _relay_client(),
-            'B': _official_client(official_key),
-            'C': _official_client(official_key),
+            spec['name']: _client_for(spec, openrouter_key) for spec in specs
         }
-    labels = {
-        'A': '中转·按抓取折叠',
-        'B': '官方·折叠',
-        'C': '官方·不折叠',
-    }
     groups = {}
-    for name in _GROUPS:
+    for spec in specs:
+        name = spec['name']
         results, tokens = run_group(name, clients[name], payloads[name], runs)
         groups[name] = {
-            'label': labels[name],
-            'model': payloads[name]['model'],
+            'label': spec['label'],
+            'base_url': _display_base_url(spec),
+            'auth': spec['auth'],
+            'auth_label': spec['auth_label'],
+            'model': spec['model'],
             'tokens': tokens,
             'runs': results,
         }
@@ -395,7 +536,7 @@ def main(argv=None):
     parser.add_argument('--case')
     parser.add_argument('--runs', type=int, default=3)
     parser.add_argument('--relay-model')
-    parser.add_argument('--official-model')
+    parser.add_argument('--openrouter-model')
     parser.add_argument('--yes', action='store_true')
     args = parser.parse_args(argv)
     if args.list is not None and args.case:
@@ -404,12 +545,16 @@ def main(argv=None):
         return list_captures(args.list)
     if not args.case:
         parser.error('需要 --list 或 --case')
+    if not (args.openrouter_model or '').strip():
+        raise SystemExit(
+            '需要 --openrouter-model，例如 anthropic/claude-opus-4.6'
+            '（以 OpenRouter 模型页为准）')
     path = args.case
     if not os.path.isabs(path):
         candidate = os.path.join(_capture_dir(), path)
         path = candidate if os.path.exists(candidate) else path
     return replay_case(
-        path, args.runs, args.relay_model, args.official_model, args.yes)
+        path, args.runs, args.relay_model, args.openrouter_model, args.yes)
 
 
 if __name__ == '__main__':

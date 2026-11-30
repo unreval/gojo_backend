@@ -203,7 +203,7 @@ class ReplayRequestTests(unittest.TestCase):
         else:
             os.environ['PROMPT_CAPTURE_DIR'] = self._saved
 
-    def test_relay_and_official_folded_bodies_match_and_unfold_restores_system(self):
+    def test_openrouter_body_differs_only_by_model_and_provider_lock(self):
         capture = {
             'captured_at': '2026-11-30T00:00:00+00:00',
             'model': 'claude-replay',
@@ -221,27 +221,182 @@ class ReplayRequestTests(unittest.TestCase):
         path.write_text(json.dumps(capture, ensure_ascii=False), encoding='utf-8')
         recorded = {name: [] for name in ('A', 'B', 'C')}
         clients = {name: _RecordingClient(recorded[name]) for name in recorded}
+        openrouter_model = 'anthropic/claude-opus-4.6'
         prompt_replay.replay_case(
-            str(path), runs=1, relay_model=None, official_model=None,
+            str(path), runs=1, relay_model=None,
+            openrouter_model=openrouter_model,
             assume_yes=True, clients=clients)
         self.assertEqual(len(recorded['A']), 1)
         self.assertEqual(len(recorded['B']), 1)
         self.assertEqual(len(recorded['C']), 1)
-        folded_a = json.dumps(recorded['A'][0], sort_keys=True, ensure_ascii=False)
-        folded_b = json.dumps(recorded['B'][0], sort_keys=True, ensure_ascii=False)
-        self.assertEqual(folded_a, folded_b)
-        self.assertIsNone(recorded['A'][0]['system'])
-        self.assertEqual(recorded['A'][0]['messages'][1]['content'], '了解。')
-        self.assertNotIn('temperature', recorded['A'][0])
-        self.assertEqual(
-            recorded['A'][0]['output_config'], capture['output_config'])
+        folded_a = recorded['A'][0]
+        folded_b = recorded['B'][0]
+        self.assertNotIn('extra_body', folded_a)
+        self.assertEqual(folded_b['extra_body'], {
+            'provider': {'only': ['anthropic'], 'allow_fallbacks': False},
+        })
+        self.assertEqual(folded_a['model'], capture['model'])
+        self.assertEqual(folded_b['model'], openrouter_model)
+        self.assertNotEqual(folded_a['model'], folded_b['model'])
+        without_transport = dict(folded_a)
+        without_transport.pop('model')
+        other = dict(folded_b)
+        other.pop('model')
+        other.pop('extra_body')
+        self.assertEqual(without_transport, other)
+        self.assertIsNone(folded_a['system'])
+        self.assertEqual(folded_a['messages'][1]['content'], '了解。')
+        self.assertNotIn('temperature', folded_a)
+        self.assertEqual(folded_a['output_config'], capture['output_config'])
         unfolded = recorded['C'][0]
         self.assertTrue(unfolded['system'])
         self.assertEqual(unfolded['system'], capture['system_blocks'])
         self.assertEqual(unfolded['messages'], capture['messages'])
         self.assertNotIn('了解。', json.dumps(unfolded['messages'], ensure_ascii=False))
-        self.assertEqual(unfolded['model'], capture['model'])
+        self.assertEqual(unfolded['model'], openrouter_model)
+        self.assertEqual(unfolded['extra_body'], folded_b['extra_body'])
         self.assertNotIn('temperature', unfolded)
+        report = next(Path(self.tmp.name).glob('replay_*.md')).read_text(encoding='utf-8')
+        self.assertIn('OpenRouter（Anthropic）', report)
+        self.assertNotIn('官方', report)
+
+    def test_missing_openrouter_model_exits(self):
+        with self.assertRaises(SystemExit) as caught:
+            prompt_replay.main(['--case', 'unused.json', '--yes'])
+        self.assertIn('openrouter-model', str(caught.exception))
+
+
+class _Rejected(Exception):
+    def __init__(self, message, status_code):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class ProviderLockTests(unittest.TestCase):
+    def test_provider_field_error_retries_once_without_lock(self):
+        calls = []
+
+        class _Client:
+            def __init__(self):
+                self.messages = self
+
+            def create(self, **kwargs):
+                calls.append(copy.deepcopy(kwargs))
+                if 'extra_body' in kwargs:
+                    raise _Rejected('unknown field provider allow_fallbacks', 400)
+                return _response('{"messages":[{"jp":"はい","zh":"嗯"}]}', model='anthropic/claude-opus-4.6')
+
+        outcome = prompt_replay._call_once(_Client(), {
+            'model': 'anthropic/claude-opus-4.6',
+            'max_tokens': 20,
+            'system': None,
+            'messages': [{'role': 'user', 'content': 'hi'}],
+            'extra_body': {'provider': {'only': ['anthropic'], 'allow_fallbacks': False}},
+        })
+        self.assertEqual(len(calls), 2)
+        self.assertIn('extra_body', calls[0])
+        self.assertNotIn('extra_body', calls[1])
+        self.assertTrue(outcome['provider_unlocked'])
+        self.assertEqual(outcome['response_model'], 'anthropic/claude-opus-4.6')
+
+
+class OpenRouterHeaderTests(unittest.TestCase):
+    def setUp(self):
+        self._saved_env = {
+            key: os.environ.get(key)
+            for key in ('ANTHROPIC_KEY', 'ANTHROPIC_BASE_URL', 'OPENROUTER_API_KEY')
+        }
+        self._saved_module_key = ai_client.ANTHROPIC_KEY
+        self._saved_client = ai_client._anthropic_client
+        self.relay_secret = 'relay-secret-do-not-send'
+        self.openrouter_secret = 'openrouter-secret-bearer'
+        os.environ['ANTHROPIC_KEY'] = self.relay_secret
+        os.environ['ANTHROPIC_BASE_URL'] = 'https://relay.example'
+        os.environ.pop('OPENROUTER_API_KEY', None)
+        ai_client.ANTHROPIC_KEY = self.relay_secret
+        ai_client._anthropic_client = None
+
+    def tearDown(self):
+        current = ai_client._anthropic_client
+        ai_client._anthropic_client = self._saved_client
+        ai_client.ANTHROPIC_KEY = self._saved_module_key
+        if current is not None and current is not self._saved_client:
+            current.close()
+        for key, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def _mock(self, sdk_client, bucket, provider='Anthropic'):
+        import httpx2
+
+        def handler(request):
+            bucket.append(request)
+            body = json.dumps({
+                'id': 'msg_test',
+                'type': 'message',
+                'role': 'assistant',
+                'model': 'anthropic/claude-opus-4.6',
+                'provider': provider,
+                'content': [{'type': 'text', 'text': '{"messages":[{"jp":"はい","zh":"嗯"}]}'}],
+                'stop_reason': 'end_turn',
+                'usage': {'input_tokens': 3, 'output_tokens': 2},
+            })
+            return httpx2.Response(
+                200,
+                content=body.encode('utf-8'),
+                headers={'content-type': 'application/json'},
+            )
+
+        sdk_client._client = httpx2.Client(transport=httpx2.MockTransport(handler))
+
+    def test_openrouter_headers_exclude_relay_key_and_relay_excludes_openrouter_key(self):
+        relay = prompt_replay._relay_client()
+        openrouter = prompt_replay._openrouter_client(self.openrouter_secret)
+        relay_requests = []
+        openrouter_requests = []
+        self._mock(relay, relay_requests)
+        self._mock(openrouter, openrouter_requests)
+        self.addCleanup(openrouter.close)
+        payload = {
+            'model': 'anthropic/claude-opus-4.6',
+            'max_tokens': 16,
+            'messages': [{'role': 'user', 'content': 'hi'}],
+        }
+        prompt_replay._call_once(relay, payload)
+        locked = dict(payload)
+        locked['extra_body'] = {
+            'provider': {'only': ['anthropic'], 'allow_fallbacks': False},
+        }
+        outcome = prompt_replay._call_once(openrouter, locked)
+        self.assertEqual(len(relay_requests), 1)
+        self.assertEqual(len(openrouter_requests), 1)
+        relay_headers = {key.lower(): value for key, value in relay_requests[0].headers.items()}
+        openrouter_headers = {
+            key.lower(): value for key, value in openrouter_requests[0].headers.items()
+        }
+        relay_blob = str(relay_requests[0].url) + relay_requests[0].content.decode('utf-8')
+        openrouter_blob = (
+            str(openrouter_requests[0].url)
+            + openrouter_requests[0].content.decode('utf-8')
+            + json.dumps(openrouter_headers, ensure_ascii=False)
+        )
+        self.assertEqual(relay_headers.get('x-api-key'), self.relay_secret)
+        self.assertNotIn(self.openrouter_secret, json.dumps(relay_headers))
+        self.assertNotIn(self.openrouter_secret, relay_blob)
+        self.assertNotIn('x-api-key', openrouter_headers)
+        self.assertEqual(
+            openrouter_headers.get('authorization'),
+            f'Bearer {self.openrouter_secret}',
+        )
+        self.assertNotIn(self.relay_secret, openrouter_blob)
+        self.assertTrue(str(openrouter_requests[0].url).startswith('https://openrouter.ai/api'))
+        self.assertNotIn('relay.example', str(openrouter_requests[0].url))
+        sent = json.loads(openrouter_requests[0].content.decode('utf-8'))
+        self.assertEqual(sent['provider'], {'only': ['anthropic'], 'allow_fallbacks': False})
+        self.assertEqual(outcome['response_provider'], 'Anthropic')
+        self.assertEqual(outcome['response_model'], 'anthropic/claude-opus-4.6')
 
 
 if __name__ == '__main__':
