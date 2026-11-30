@@ -24,9 +24,12 @@
 """
 from datetime import datetime, timezone
 from contextvars import ContextVar
+import copy
 import hashlib
 import json
+import os
 import re
+import time
 import unicodedata
 import uuid
 from fastapi import APIRouter
@@ -105,8 +108,127 @@ def _create_json_resilient(model, max_tokens, system_blocks, messages):
         on_retry=_log_retry)
 
 
+_CAPTURE_NAME = re.compile(r'^\d{8}T\d+_[0-9a-f]{8}\.json$')
+_USAGE_KEYS = (
+    'input_tokens', 'output_tokens',
+    'cache_creation_input_tokens', 'cache_read_input_tokens',
+)
+
+
+def _prompt_capture_enabled():
+    return bool((os.environ.get('PROMPT_CAPTURE_DIR') or '').strip())
+
+
+def _prompt_capture_keep():
+    raw = os.environ.get('PROMPT_CAPTURE_KEEP', '200')
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 200
+    return value if value >= 0 else 200
+
+
+def _prompt_capture_failed(exc):
+    """One line, exception type only. Never print prompt or reply text."""
+    print(f'[prompt_capture] failed {type(exc).__name__}')
+
+
+def _usage_fields(usage):
+    if usage is None:
+        return None
+    found = {}
+    for key in _USAGE_KEYS:
+        if isinstance(usage, dict):
+            value = usage.get(key)
+        else:
+            value = getattr(usage, key, None)
+        if value is not None:
+            found[key] = value
+    return found or None
+
+
+def _prompt_capture_begin(model, max_tokens, system_blocks, messages):
+    """Snapshot the request before folding. No-op unless PROMPT_CAPTURE_DIR is set."""
+    if not _prompt_capture_enabled():
+        return None
+    try:
+        import ai_client
+        return {
+            'started': time.perf_counter(),
+            'model': model,
+            'max_tokens': max_tokens,
+            'system_blocks': copy.deepcopy(system_blocks),
+            'messages': copy.deepcopy(messages),
+            'fold_system_into_messages': bool(ai_client.FOLD_SYSTEM_INTO_MESSAGES),
+        }
+    except Exception as exc:
+        _prompt_capture_failed(exc)
+        return None
+
+
+def _prompt_capture_prune(directory, keep):
+    entries = []
+    with os.scandir(directory) as scan:
+        for entry in scan:
+            if entry.is_file() and _CAPTURE_NAME.match(entry.name):
+                entries.append((entry.stat().st_mtime_ns, entry.name, entry.path))
+    entries.sort()
+    extra = len(entries) - keep
+    for _, _, path in entries[:extra if extra > 0 else 0]:
+        os.remove(path)
+
+
+def _prompt_capture_finish(
+    capture, *, raw=None, response=None, error_type=None,
+    schema_used=False, schema_unsupported_fallback=False,
+    schema_empty_fallback=False, output_config=None,
+):
+    if not capture or not _prompt_capture_enabled():
+        return
+    temporary = None
+    try:
+        directory = os.environ.get('PROMPT_CAPTURE_DIR').strip()
+        os.makedirs(directory, exist_ok=True)
+        document = {
+            'captured_at': datetime.now(timezone.utc).isoformat(),
+            'model': capture['model'],
+            'max_tokens': capture['max_tokens'],
+            'system_blocks': capture['system_blocks'],
+            'messages': capture['messages'],
+            'fold_system_into_messages': capture['fold_system_into_messages'],
+            'output_config': output_config if schema_used else None,
+            'schema_used': bool(schema_used),
+            'schema_unsupported_fallback': bool(schema_unsupported_fallback),
+            'schema_empty_fallback': bool(schema_empty_fallback),
+            'raw': raw,
+            'response_model': getattr(response, 'model', None) if response is not None else None,
+            'stop_reason': getattr(response, 'stop_reason', None) if response is not None else None,
+            'usage': _usage_fields(getattr(response, 'usage', None) if response is not None else None),
+            'elapsed_seconds': time.perf_counter() - capture['started'],
+            'error_type': error_type,
+        }
+        payload = json.dumps(document, ensure_ascii=False, default=str)
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%f')
+        digest = hashlib.sha256(payload.encode('utf-8')).hexdigest()[:8]
+        path = os.path.join(directory, f'{stamp}_{digest}.json')
+        temporary = path + '.tmp'
+        with open(temporary, 'w', encoding='utf-8') as handle:
+            handle.write(payload)
+        os.replace(temporary, path)
+        temporary = None
+        _prompt_capture_prune(directory, _prompt_capture_keep())
+    except Exception as exc:
+        if temporary:
+            try:
+                os.remove(temporary)
+            except OSError:
+                pass
+        _prompt_capture_failed(exc)
+
+
 def _create_json(model, max_tokens, system_blocks, messages):
     """Request one GenerationEnvelope; fall back only if schema is unsupported."""
+    capture = _prompt_capture_begin(model, max_tokens, system_blocks, messages)
     system_blocks, messages = fold_system_into_messages(system_blocks, messages)
     kwargs = dict(
         model=model,
@@ -114,15 +236,20 @@ def _create_json(model, max_tokens, system_blocks, messages):
         system=system_blocks,
         messages=messages,
     )
+    schema_used = False
+    schema_unsupported_fallback = False
+    schema_empty_fallback = False
+    sent_output_config = None
     if GENERATION_JSON_SCHEMA and model not in _schema_unavailable_models:
+        sent_output_config = {'format': {
+            'type': 'json_schema',
+            'schema': generation_schema(),
+        }}
         try:
             response = _provider_create(
                 **kwargs,
                 timeout=GENERATION_SCHEMA_PROBE_TIMEOUT,
-                output_config={'format': {
-                    'type': 'json_schema',
-                    'schema': generation_schema(),
-                }},
+                output_config=sent_output_config,
             )
         except Exception as exc:
             detail = str(exc).lower()
@@ -134,20 +261,32 @@ def _create_json(model, max_tokens, system_blocks, messages):
                 or _schema_probe_timed_out(exc)
             )
             if not unsupported:
+                _prompt_capture_finish(capture, error_type=type(exc).__name__)
                 raise
+            schema_unsupported_fallback = True
             _schema_unavailable_models.add(model)
             print(f'[generation] schema unavailable model={model} '
                   f'error_type={type(exc).__name__}; using prompt contract')
             response = _provider_create(**kwargs)
         else:
             if not extract_text(response).strip():
+                schema_empty_fallback = True
                 _schema_unavailable_models.add(model)
                 print(f'[generation] schema returned empty model={model}; '
                       f'using prompt contract')
                 response = _provider_create(**kwargs)
+            else:
+                schema_used = True
     else:
         response = _provider_create(**kwargs)
     raw = extract_text(response).strip()
+    _prompt_capture_finish(
+        capture, raw=raw, response=response,
+        schema_used=schema_used,
+        schema_unsupported_fallback=schema_unsupported_fallback,
+        schema_empty_fallback=schema_empty_fallback,
+        output_config=sent_output_config,
+    )
     return raw, response
 
 
