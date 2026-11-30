@@ -5,6 +5,7 @@
 它只是标记，不等于线上的完整校验，也不判断回答对错。
 
 折叠调用 ai_client.fold_system_into_messages，和线上同一份实现。
+客户端也只从 ai_client.get_anthropic 取，不在这里直接构造 SDK。
 ai_client 只依赖配置和环境变量，不拉起数据库。本脚本不 import route_chat。
 """
 from __future__ import annotations
@@ -19,9 +20,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-import anthropic
-
-from ai_client import extract_text, fold_system_into_messages
+from ai_client import extract_text, fold_system_into_messages, get_anthropic
 
 
 _CAPTURE_NAME = re.compile(r'^\d{8}T\d+_[0-9a-f]{8}\.json$')
@@ -256,11 +255,10 @@ def list_captures(limit):
 
 
 def _relay_client():
-    key = os.environ.get('ANTHROPIC_KEY') or os.environ.get('ANTHROPIC_API_KEY')
-    if not key:
+    if not (os.environ.get('ANTHROPIC_KEY') or '').strip():
         raise SystemExit('ANTHROPIC_KEY 未设置')
-    # 不传 base_url，SDK 自己读 ANTHROPIC_BASE_URL。
-    return anthropic.Anthropic(api_key=key)
+    # get_anthropic 用 ANTHROPIC_KEY，且不传 base_url，SDK 自己读 ANTHROPIC_BASE_URL。
+    return get_anthropic()
 
 
 def _official_key():
@@ -274,7 +272,8 @@ def _official_key():
 
 
 def _official_client(key):
-    return anthropic.Anthropic(api_key=key, base_url='https://api.anthropic.com')
+    return get_anthropic().with_options(
+        api_key=key, base_url='https://api.anthropic.com')
 
 
 def _confirm(chars, runs, assume_yes):
