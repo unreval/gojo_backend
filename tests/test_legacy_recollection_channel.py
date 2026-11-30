@@ -205,9 +205,10 @@ class LegacyRecollectionSqlTests(unittest.TestCase):
         self.assertEqual(result['legacy_recollections'], [])
         self.assertTrue(all(row.get('authority') == AUTHORITY for row in result['facts']))
 
-    def test_at_most_three_legacy_rows_ignore_mention_count(self):
+    def test_at_most_max_legacy_rows_ignore_mention_count(self):
+        import smart_recall
         inserted = []
-        for day, mentions in ((1, 999), (5, 1), (10, 1), (15, 1), (20, 1)):
+        for day, mentions in ((1, 999), (5, 1), (10, 1), (15, 1), (20, 1), (25, 1), (28, 1)):
             inserted.append(self.insert_legacy(
                 '海边',
                 timestamp=datetime(2026, 8, day, 12, 0),
@@ -215,9 +216,9 @@ class LegacyRecollectionSqlTests(unittest.TestCase):
             ))
         result = self.recall('海边')
         kept = [row['id'] for row in result['legacy_recollections']]
-        self.assertEqual(len(kept), 3)
+        self.assertEqual(len(kept), smart_recall.LEGACY_RECOLLECTION_MAX)
         self.assertNotIn(inserted[0], kept)
-        self.assertEqual(kept, [inserted[4], inserted[3], inserted[2]])
+        self.assertEqual(kept, [inserted[6], inserted[5], inserted[4], inserted[3], inserted[2]])
 
     def test_status_category_stays_out(self):
         self.insert_legacy('她今天很累', category='状态')
