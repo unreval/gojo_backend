@@ -23,6 +23,8 @@ services:
     environment:
       TZ: Asia/Shanghai
       PYTHONUNBUFFERED: "1"
+    volumes:
+      - prompt-captures:/app/prompt_captures
     logging: *default-logging
     depends_on:
       db:
@@ -70,3 +72,4 @@ volumes:
   pgdata:
   caddy-data:
   caddy-config:
+  prompt-captures:
