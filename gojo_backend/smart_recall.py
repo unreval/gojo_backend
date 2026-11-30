@@ -21,6 +21,7 @@
 import json
 import logging
 import math
+import statistics
 import time as _time
 from datetime import datetime, time, timedelta, timezone
 
@@ -41,15 +42,20 @@ _LOGGER = logging.getLogger(__name__)
 
 # 身份相关分类，权重更高（这些忘了最伤）
 IDENTITY_CATS = {'身份', '关系', '喜好', '厌恶', '健康'}
-IDENTITY_WEIGHT = 1.3
+IDENTITY_WEIGHT = 1.1
 NORMAL_WEIGHT = 1.0
 
-# 时间衰减半衰期（天）：45 天后衰减到约 0.77，90 天约 0.66
+# 时间衰减半衰期（天）。下限 0.8：刚发生为 1.0，45 天约为 0.87，90 天约为 0.83。
 DECAY_HALFLIFE = 45
+DECAY_FLOOR = 0.8
 
-# 向量相似度阈值：低于这个不算命中
+# 没有本轮基线时仍用绝对阈值：低于 VEC_THRESHOLD 不算，超出部分乘 VEC_SCALE。
 VEC_THRESHOLD = 0.35
 VEC_SCALE = 6  # 超过阈值的部分乘以这个系数
+# 有本轮基线时：(sim - median) / max(p90 - median, VEC_REL_MIN_SPREAD)，封顶 VEC_REL_CAP。
+VEC_REL_CAP = 3.0
+VEC_REL_MIN_SPREAD = 0.01
+VEC_BASELINE_MIN_CANDIDATES = 20
 
 # 各级取多少条
 FACT_TOP_K = 12         # 第一级：最多取多少条事实
@@ -57,7 +63,7 @@ BOND_PER_FACT = 2       # 第二级：每条事实最多带几条关联 bond
 LOOSE_BOND_K = 6        # 兜底池：独立 bond 取几条
 TOLD_TOP_K = 5          # told 桶单独取几条
 PINNED_MAX = 15         # 钉住的记忆最多注入多少条
-LEGACY_RECOLLECTION_MAX = 3   # 模糊旧印象最多注入多少条
+LEGACY_RECOLLECTION_MAX = 5   # 模糊旧印象最多注入多少条
 LEGACY_AUTHORITY = 'generated_recollection'
 
 # 先取一个足够覆盖周级对话、但始终有上界的候选池，再按相关性排序。
@@ -99,15 +105,15 @@ def _category_weight(category):
 
 
 def _time_decay(last_ts, now):
-    """时间衰减：最近的接近 1.0，越久越低但不会低于 0.55"""
+    """时间衰减：最近的接近 1.0，越久越低但不会低于 0.8。没有时间戳时返回 0.8。"""
     if not last_ts:
-        return 0.7  # 没有时间戳的给个中间值
+        return DECAY_FLOOR
     if hasattr(last_ts, 'timestamp'):
         age_seconds = now - last_ts.timestamp()
     else:
         age_seconds = now - last_ts
     age_days = max(0, age_seconds / 86400)
-    return 0.55 + 0.45 * math.exp(-age_days / DECAY_HALFLIFE)
+    return DECAY_FLOOR + (1 - DECAY_FLOOR) * math.exp(-age_days / DECAY_HALFLIFE)
 
 
 def _mention_strength(count):
@@ -137,21 +143,51 @@ def _keyword_hits(content, user_message):
     return hits
 
 
-def _vector_score(query_embedding, memory_embedding):
-    """Return the scaled semantic contribution, or zero when unavailable."""
+def _vector_baseline(query_embedding, embeddings):
+    """Return (median, p90) cosine against this round's candidate vectors.
+
+    None embeddings are skipped. Returns None when the query is missing or
+    fewer than VEC_BASELINE_MIN_CANDIDATES vectors can be scored. Similarity
+    always goes through _cosine_sim. p90 is the ascending-sort index
+    int(len(sims) * 0.9), not a separately interpolated percentile.
+    """
+    if query_embedding is None:
+        return None
+    sims = []
+    for embedding in embeddings:
+        if embedding is None:
+            continue
+        sims.append(_cosine_sim(query_embedding, embedding))
+    if len(sims) < VEC_BASELINE_MIN_CANDIDATES:
+        return None
+    ordered = sorted(sims)
+    return (statistics.median(sims), ordered[int(len(ordered) * 0.9)])
+
+
+def _vector_score(query_embedding, memory_embedding, baseline=None):
+    """Return the scaled semantic contribution, or zero when unavailable.
+
+    baseline=None keeps the absolute threshold. A (median, p90) pair scores
+    this memory relative to the current candidate pool, capped at VEC_REL_CAP.
+    """
     if query_embedding is None or memory_embedding is None:
         return 0.0
     try:
         sim = _cosine_sim(query_embedding, memory_embedding)
-        return (sim - VEC_THRESHOLD) * VEC_SCALE if sim > VEC_THRESHOLD else 0.0
+        if baseline is None:
+            return (sim - VEC_THRESHOLD) * VEC_SCALE if sim > VEC_THRESHOLD else 0.0
+        median, p90 = baseline
+        spread = max(p90 - median, VEC_REL_MIN_SPREAD)
+        return min(max((sim - median) / spread, 0.0), VEC_REL_CAP)
     except Exception:
         return 0.0
 
 
-def _relevance_score(content, user_message, query_embedding=None, memory_embedding=None):
+def _relevance_score(content, user_message, query_embedding=None, memory_embedding=None,
+                     vector_baseline=None):
     """Lexical + optional vector relevance shared by fact and bond recall."""
     return _keyword_hits(content, user_message) * 2 + _vector_score(
-        query_embedding, memory_embedding)
+        query_embedding, memory_embedding, baseline=vector_baseline)
 
 
 def _bounded_weight(weight, default=1.0):
@@ -177,10 +213,11 @@ def _recall_weight_disabled(weight):
 
 def _score_bond_candidate(content, timestamp, user_message,
                           query_embedding=None, memory_embedding=None,
-                          recall_weight=1.0):
+                          recall_weight=1.0, vector_baseline=None):
     """Score an independent bond/told without padding unrelated results."""
     relevance = _relevance_score(
-        content, user_message, query_embedding, memory_embedding)
+        content, user_message, query_embedding, memory_embedding,
+        vector_baseline=vector_baseline)
     if relevance <= 0:
         return 0.0, relevance
     return (
@@ -209,6 +246,19 @@ def _trace_selected_items(label, items, item_type):
     suffix = '' if len(items or []) <= 12 else ',…'
     print(f'[recall_trace] {label} selected={len(items or [])} '
           f'items=[{";".join(refs)}{suffix}]')
+
+
+def _trace_vector_baseline(table, embeddings, baseline):
+    """Distribution only. Never print memory content."""
+    n = sum(1 for embedding in embeddings if embedding is not None)
+    if baseline is None:
+        print(f'[recall_trace] vector_baseline table={table} n={n} baseline=none')
+        return
+    median, p90 = baseline
+    print(
+        f'[recall_trace] vector_baseline table={table} n={n} '
+        f'median={median:.6f} p90={p90:.6f}'
+    )
 
 
 def _trace_date_scoped(rows, target_date):
@@ -302,10 +352,12 @@ def _date_scoped_extra(user_id, character_id, user_message, now_local):
 
 
 def score_fact(content, category, timestamp, mention_count, last_mentioned,
-               user_message, query_embedding=None, memory_embedding=None):
+               user_message, query_embedding=None, memory_embedding=None,
+               vector_baseline=None):
     """给一条 long_memory 打分。分数越高越该被召回。"""
     relevance = _relevance_score(
-        content, user_message, query_embedding, memory_embedding)
+        content, user_message, query_embedding, memory_embedding,
+        vector_baseline=vector_baseline)
 
     # 时间衰减用 last_mentioned（如果有），否则用创建时间
     now_ts = _time.time()
@@ -317,9 +369,12 @@ def score_fact(content, category, timestamp, mention_count, last_mentioned,
 
 
 def _score_legacy_recollection(content, category, timestamp, user_message,
-                               now, query_embedding=None, memory_embedding=None):
+                               now, query_embedding=None, memory_embedding=None,
+                               vector_baseline=None):
     """模糊旧印象的排序分。不含 mention_count 项，避免被 reinforce 自我强化。"""
-    return (_relevance_score(content, user_message, query_embedding, memory_embedding)
+    return (_relevance_score(
+                content, user_message, query_embedding, memory_embedding,
+                vector_baseline=vector_baseline)
             * _category_weight(category)
             * _time_decay(timestamp, now))
 
@@ -447,6 +502,13 @@ def two_level_recall(user_id, character_id, user_message,
             except Exception:
                 pass
 
+        long_candidate_embeddings = [
+            fact_embeddings.get(row[0])
+            for row in list(all_facts) + list(legacy_source_rows)
+        ]
+        long_baseline = _vector_baseline(query_embedding, long_candidate_embeddings)
+        _trace_vector_baseline('long_memory', long_candidate_embeddings, long_baseline)
+
         now_ts = _time.time()
         scored_legacy = []
         for row in legacy_source_rows:
@@ -459,7 +521,8 @@ def two_level_recall(user_id, character_id, user_message,
                 'category': category,
                 'score': _score_legacy_recollection(
                     content, category, ts, user_message, now_ts,
-                    query_embedding, fact_embeddings.get(fid)),
+                    query_embedding, fact_embeddings.get(fid),
+                    vector_baseline=long_baseline),
                 'authority': LEGACY_AUTHORITY,
             })
         scored_legacy.sort(key=lambda item: item['score'], reverse=True)
@@ -528,7 +591,8 @@ def two_level_recall(user_id, character_id, user_message,
                 entry['content'], entry['category'],
                 entry['timestamp'], entry['mention_count'],
                 entry['last_mentioned'], user_message,
-                query_embedding, mem_emb
+                query_embedding, mem_emb,
+                vector_baseline=long_baseline,
             ) * _recall_weight_multiplier(entry.get('recall_weight'))
 
         # The told bucket is a role-scoped view of these same canonical facts.
@@ -635,6 +699,12 @@ def two_level_recall(user_id, character_id, user_message,
             except Exception:
                 bond_embeddings = {}
 
+        bond_candidate_embeddings = [
+            bond_embeddings.get(row[0]) for row in loose_candidates
+        ]
+        bond_baseline = _vector_baseline(query_embedding, bond_candidate_embeddings)
+        _trace_vector_baseline('bond_memory', bond_candidate_embeddings, bond_baseline)
+
         # 对独立 bond 打分；bond 表没有 per-row recall_weight，因此固定为 1.0。
         # LOOSE_BOND_K 只是最终注入上限，0 分的不硬塞。
         loose_bonds = []
@@ -653,6 +723,7 @@ def two_level_recall(user_id, character_id, user_message,
                 query_embedding=query_embedding,
                 memory_embedding=mem_emb,
                 recall_weight=1.0,
+                vector_baseline=bond_baseline,
             )
             if score <= 0:
                 continue
@@ -701,6 +772,7 @@ def two_level_recall(user_id, character_id, user_message,
                 query_embedding=query_embedding,
                 memory_embedding=bond_embeddings.get(tid),
                 recall_weight=1.0,
+                vector_baseline=bond_baseline,
             )
             if score <= 0:
                 continue
