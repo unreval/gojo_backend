@@ -572,7 +572,7 @@ def _strip_think(chat, raw):
     else:
         first = 'true' if think_at < messages_at else 'false'
     if isinstance(think, str):
-        shown = think.replace('\r\n', ' ').replace('\n', ' ').replace('\r', ' ')[:120]
+        shown = think.replace('\r\n', ' ').replace('\n', ' ').replace('\r', ' ')[:240]
         chars = len(think)
     else:
         shown = '<non-string>'

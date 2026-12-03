@@ -446,6 +446,29 @@ think 里的内容不要原样搬进 messages。
 格式：{"think":"……","emotion":"情绪","messages":[{"jp":"日语","zh":"中文翻译"}]}
 think 只在输出 JSON 时写；按 EMOTION/JP/ZH 逐行格式输出时不要写。'''
 
+THINK_SPEC_V2 = '''【回复前先想一下——think 字段】
+在 JSON 最前面先写 think，再写 emotion 和 messages。
+think 是你自己心里过的一下，她看不到。用中文写，不超过 120 字，按顺序想三件事：
+1. 她这几句话真正想表达什么——字面背后的意思和情绪；是认真、开玩笑、玩梗，还是在试探。
+2. 要接好这句话，需要知道她或你们之间的哪些事？上面的记忆和最近的对话里有没有：有，就简短写出是哪一句；没有，就写「不知道」。不要拿一条不相干的喜好或习惯，去推一件没听她说过的事。
+3. 你自己怎么看，打算怎么接。第 2 步是「不知道」的，回复里可以直接问她，或者说明这是你猜的。
+然后 messages 照你想的去回。没把握她什么意思时，think 里就写没把握，回复里可以直接问她。
+think 里的内容不要原样搬进 messages。
+格式：{"think":"……","emotion":"情绪","messages":[{"jp":"日语","zh":"中文翻译"}]}
+think 只在输出 JSON 时写；按 EMOTION/JP/ZH 逐行格式输出时不要写。'''
+
+
+def _think_spec():
+    """按 REPLY_THINK_VERSION 选 think 说明。每次调用时读 config。未知版本打日志、用 v1。"""
+    import config
+    version = getattr(config, 'REPLY_THINK_VERSION', 'v1')
+    if version == 'v2':
+        return THINK_SPEC_V2
+    if version != 'v1':
+        print(f'[prompt] unknown think version={version}, using v1')
+    return THINK_SPEC
+
+
 _THINK_ANCHOR = (
     '不要输出 <<<OFFLINE_CHARACTER_STATES>>> 或任何内部状态 JSON。那些不是当前协议，用户永远不该看到。'
 )
@@ -462,7 +485,8 @@ def _insert_think_spec(text):
         insert_at += 2
     elif text.startswith('\n', insert_at) or text.startswith('\r', insert_at):
         insert_at += 1
-    spec = THINK_SPEC if THINK_SPEC.endswith('\n') else THINK_SPEC + '\n'
+    chosen = _think_spec()
+    spec = chosen if chosen.endswith('\n') else chosen + '\n'
     return text[:insert_at] + spec + text[insert_at:]
 
 

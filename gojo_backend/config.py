@@ -111,6 +111,9 @@ GENERATION_JSON_SCHEMA = os.getenv(
 REPLY_THINK_ENABLED = os.getenv(
     'REPLY_THINK_ENABLED', 'false').strip().lower() in ('1', 'true')
 
+# think 的版本。v1 = 她想表达什么／我怎么看；v2 = 多一步「我知不知道」。
+# 只在 REPLY_THINK_ENABLED 为真时生效。未知值按 v1 处理。
+REPLY_THINK_VERSION = (os.getenv('REPLY_THINK_VERSION', 'v1') or 'v1').strip().lower()
 
 def _positive_seconds(name, default):
     try:
