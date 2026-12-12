@@ -365,6 +365,29 @@ def _maybe_revise_schedule(character_id):
         print(f'[diary_scheduler] {character_id} 自主复核出错:{e}')
 
 
+def _maybe_refresh_weather():
+    """Refresh one cached forecast per city before generation and revision.
+
+    Failures stay inside this step. The rest of the tick still runs.
+    """
+    try:
+        from config import WEATHER_CHARACTERS
+        import weather
+        today = datetime.now(CN_TZ).date()
+        cities = []
+        for character_id in sorted(WEATHER_CHARACTERS):
+            city = weather.current_city(character_id, TARGET_USER, today)
+            if city not in cities:
+                cities.append(city)
+        for city in cities:
+            try:
+                weather.refresh(city)
+            except Exception as exc:
+                print(f'[weather] {city} refresh failed: {exc}')
+    except Exception as exc:
+        print(f'[diary_scheduler] 天气刷新出错: {exc}')
+
+
 def _maybe_prefetch_pois():
     """A2: 单进程内每天最多尝试一次 POI 预取到 DB 缓存。
 
@@ -393,6 +416,10 @@ def _tick():
         _maybe_prefetch_pois()
     except Exception as e:
         print(f'[diary_scheduler] POI 预取 tick 出错: {e}')
+    try:
+        _maybe_refresh_weather()
+    except Exception as e:
+        print(f'[diary_scheduler] 天气刷新 tick 出错: {e}')
     for cid in char_ids:
         try:
             _maybe_generate_schedule(cid)     # ★ 先确保今天有日程

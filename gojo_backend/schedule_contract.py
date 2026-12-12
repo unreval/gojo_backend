@@ -64,6 +64,7 @@ REVISION_REASONS = frozenset({
     'overrun',
     'fatigue',
     'conflict',
+    'weather',
 })
 
 # Guard only: it never writes a state and it never infers an intent from text.
