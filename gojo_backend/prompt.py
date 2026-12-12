@@ -862,6 +862,18 @@ def _build_prompt_parts(user_id, character_id=DEFAULT_CHARACTER_ID,
     except Exception as _e:
         schedule_text = ''
         print(f'[prompt] 日程注入跳过：{_e}')
+    weather_text = ''
+    try:
+        from config import WEATHER_CHARACTERS
+        if str(character_id or '').strip().lower() in WEATHER_CHARACTERS:
+            import weather
+            city = weather.current_city(character_id, user_id, now_local.date())
+            weather_text = weather.format_now_text(
+                weather.get_cached(city, now_local), city, now_local) or ''
+    except Exception:
+        weather_text = ''
+    if weather_text:
+        weather_text = '\n' + weather_text
     time_ctx = get_time_context(user_message, now=now_local)
     emotion_list = ', '.join(EMOTIONS)
     open_promises = _format_open_promises(character_id, user_id, now_local)
@@ -878,7 +890,7 @@ def _build_prompt_parts(user_id, character_id=DEFAULT_CHARACTER_ID,
     query_recall = f"""{memory_text}{bond_text}{told_text}""".strip() or '（还没有关于她的记忆）'
 
     dynamic_tail = f"""{query_recall}
-{pinned_block}{summary_block}{episode_block}{stage_text}{temporal_text}{schedule_text}{open_promises}{period_text}{recall_text}{diary_hint_block}{accounts_text}{avoid_text}{no_repeat_text}
+{pinned_block}{summary_block}{episode_block}{stage_text}{temporal_text}{schedule_text}{weather_text}{open_promises}{period_text}{recall_text}{diary_hint_block}{accounts_text}{avoid_text}{no_repeat_text}
 
 {time_ctx}{extra_suffix}
 

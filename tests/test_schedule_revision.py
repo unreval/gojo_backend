@@ -781,7 +781,8 @@ class TestArchitectureInvariants:
         import schedule_revision
         for rule_id in (schedule_revision.RULE_POI_CLOSED,
                         schedule_revision.RULE_UNREACHABLE,
-                        schedule_revision.RULE_FATIGUE):
+                        schedule_revision.RULE_FATIGUE,
+                        schedule_revision.RULE_WEATHER):
             assert rule_id in REVISION_REASONS, f'{rule_id} not in REVISION_REASONS'
 
     def test_get_opening_spec_exists(self):
@@ -1011,6 +1012,7 @@ def test_scheduler_orders_revision_and_isolates_character_failure(revision_fails
         stack.enter_context(patch.object(diary_scheduler, '_get_active_character_ids',
                                          return_value=['c1', 'c2']))
         stack.enter_context(patch.object(diary_scheduler, '_maybe_prefetch_pois'))
+        stack.enter_context(patch.object(diary_scheduler, '_maybe_refresh_weather'))
         stack.enter_context(patch.object(schedule_revision, 'revise_schedule', side_effect=revise))
         worker = stack.enter_context(patch.object(diary_scheduler.threading, 'Thread'))
         for name in ('generate_schedule', 'write_diary', 'peek_diary', 'react_to_comments'):

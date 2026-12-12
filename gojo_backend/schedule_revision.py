@@ -3,6 +3,7 @@
 Called once per character from diary_scheduler._tick (every ~3 hours).
 Each rule processes at most one event per tick to avoid wholesale rearrangement.
 All writes go through db_schedule.commit_schedule_transition.
+The weather rule reads only the in-process forecast cache. It does not fetch.
 """
 from __future__ import annotations
 
@@ -15,6 +16,15 @@ from typing import Any, Dict, List, Optional
 RULE_POI_CLOSED = 'poi_closed'
 RULE_UNREACHABLE = 'unreachable'
 RULE_FATIGUE = 'fatigue'
+RULE_WEATHER = 'weather'
+
+_OUTDOOR_CATEGORIES = frozenset({'park', 'shrine', 'temple', 'landmark'})
+_OUTDOOR_TITLE_MARKS = (
+    '散步', '公园', '野餐', '跑步', '晨跑', '夜跑',
+    '赏花', '赏枫', '花火', '参拜', '登山', '徒步', '骑车',
+)
+_WEATHER_LOOKAHEAD = timedelta(hours=6)
+_WEATHER_RAIN_CANCEL = 70
 
 # ── Tuning constants ──
 _FATIGUE_THRESHOLD_MINUTES = 360   # 6 h of hard_busy → cancel optional
@@ -68,6 +78,13 @@ def revise_schedule(character_id: str, user_id: str,
             return results
 
     r = _rule_fatigue(today_events, planned, character_id, user_id, now)
+    if r:
+        results.append(r)
+        today_events, planned = _refresh_planned(character_id, user_id, now)
+        if not planned:
+            return results
+
+    r = _rule_weather(planned, character_id, user_id, now)
     if r:
         results.append(r)
 
@@ -422,4 +439,78 @@ def _rule_fatigue(all_events: list, planned: list,
             'ok': result.get('ok', False),
         }
 
+    return None
+
+
+# ═══════════════════════════════════════════════════════════
+#  Rule 4: weather
+# ═══════════════════════════════════════════════════════════
+
+def _is_outdoor(event) -> bool:
+    place = event.get('planned_place')
+    if place:
+        category = str(place.get('verified_category') or '').strip().lower()
+        return category in _OUTDOOR_CATEGORIES
+    title = event.get('title') or ''
+    return any(mark in title for mark in _OUTDOOR_TITLE_MARKS)
+
+
+def _span_is_rainy(forecast, start, end) -> bool:
+    import weather
+    if end <= start:
+        return False
+    point = start
+    while point < end:
+        probability = weather.precipitation_probability_at(forecast, point)
+        if probability is not None and probability >= _WEATHER_RAIN_CANCEL:
+            return True
+        nxt = point.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+        if nxt <= point:
+            nxt = point + timedelta(hours=1)
+        point = nxt
+    return False
+
+
+def _rule_weather(planned: list, character_id: str, user_id: str,
+                  now: datetime) -> Optional[Dict[str, Any]]:
+    """Cancel one nearby optional outdoor plan when rain is likely.
+
+    Reads the process cache only. Does not fetch.
+    """
+    from config import WEATHER_CHARACTERS
+    if str(character_id or '').strip().lower() not in WEATHER_CHARACTERS:
+        return None
+    import weather
+    city = weather.current_city(character_id, user_id, now.date())
+    forecast = weather.get_cached(city, now)
+    if not forecast:
+        return None
+    horizon = now + _WEATHER_LOOKAHEAD
+    for event in planned:
+        if event.get('fixedness') not in ('optional', 'flavor'):
+            continue
+        start = event.get('planned_start_at')
+        end = event.get('planned_end_at')
+        if not start or not end or start.tzinfo is None or end.tzinfo is None:
+            continue
+        if start <= now or start > horizon:
+            continue
+        if not _is_outdoor(event):
+            continue
+        if not _span_is_rainy(forecast, start, end):
+            continue
+        intent = {
+            'type': 'cancel',
+            'event_id': event['id'],
+            'expected_revision': event['revision'],
+            'reason': RULE_WEATHER,
+        }
+        result = _commit(character_id, user_id, intent, now)
+        return {
+            'rule': RULE_WEATHER,
+            'event_id': event['id'],
+            'action': 'cancel',
+            'detail': f'{city} rain',
+            'ok': result.get('ok', False),
+        }
     return None
