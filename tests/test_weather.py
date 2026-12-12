@@ -21,14 +21,14 @@ def _response(payload):
 
 
 def _payload(day='2026-12-12', probs=None, current_code=61, current_temp=8,
-             daily_code=61, tmax=12, tmin=4):
+             daily_code=61, tmax=12, tmin=4, hourly_code=1):
     chosen = probs or {}
     hours, temps, rain, codes = [], [], [], []
     for hour in range(24):
         hours.append(f'{day}T{hour:02d}:00')
         temps.append(10)
         rain.append(chosen.get(hour, 0))
-        codes.append(1)
+        codes.append(hourly_code)
     return {
         'utc_offset_seconds': 32400,
         'current': {
@@ -102,7 +102,8 @@ def test_weather_codes(code, label):
 
 def test_unknown_code_is_absent_from_text():
     import weather
-    parsed = weather._parse_forecast(_payload(current_code=4, daily_code=4))
+    parsed = weather._parse_forecast(_payload(
+        current_code=4, daily_code=4, hourly_code=4))
     now = datetime(2026, 12, 12, 14, tzinfo=CN_TZ)
     assert weather.day_summary(parsed, date(2026, 12, 12)) is None
     assert weather.format_now_text(parsed, 'tokyo', now) == ''
@@ -464,7 +465,7 @@ def test_chat_prompt_puts_cached_weather_only_in_dynamic_tail(monkeypatch):
         AssertionError('chat path called requests.get')))
     blocks = prompt.build_system_blocks('u', 'gojo', '茶', context_pack=pack)
     assert '【你所在城市此刻的天气（东京，真实）】' in blocks[2]['text']
-    assert '现在小雨，8°C。今天接下来：下午降雨概率70%。' in blocks[2]['text']
+    assert '现在大致晴，10°C。今天接下来：下午降雨概率70%。' in blocks[2]['text']
     assert '【你所在城市此刻的天气' not in blocks[0]['text']
     assert '【你所在城市此刻的天气' not in blocks[1]['text']
     assert blocks[0]['cache_control'] == {'type': 'ephemeral'}
@@ -488,3 +489,71 @@ def test_chat_prompt_without_cache_matches_weather_disabled(monkeypatch):
     assert [block['text'] for block in disabled] == [block['text'] for block in plain]
     assert '【你所在城市此刻的天气' not in plain[2]['text']
     assert plain[2]['text'].rstrip().endswith('系统触发语只负责执行。')
+
+
+def _manual_forecast(hourly, current=None):
+    return {'hourly': hourly, 'current': current}
+
+
+def _cn_slot(hour, code, temp, probability):
+    return {
+        'time': datetime(2026, 12, 12, hour, tzinfo=CN_TZ),
+        'weather_code': code,
+        'temperature_2m': temp,
+        'precipitation_probability': probability,
+    }
+
+
+def test_format_now_uses_the_hour_that_contains_now():
+    import weather
+    now = datetime(2026, 12, 12, 20, 30, tzinfo=CN_TZ)
+    forecast = _manual_forecast(
+        [_cn_slot(20, 61, 9, 10)],
+        current={
+            'time': datetime(2026, 12, 12, 8, tzinfo=CN_TZ),
+            'weather_code': 3,
+            'temperature_2m': 14,
+        })
+    text = weather.format_now_text(forecast, 'tokyo', now)
+    assert '现在小雨，9°C' in text
+    assert '14' not in text
+    assert text.endswith('聊到天气、出门、穿衣时照实说；不要主动播报天气。')
+
+
+def test_format_now_uses_current_within_one_hour_when_the_hour_is_missing():
+    import weather
+    now = datetime(2026, 12, 12, 15, 30, tzinfo=CN_TZ)
+    forecast = _manual_forecast(
+        [],
+        current={
+            'time': now - timedelta(minutes=30),
+            'weather_code': 3,
+            'temperature_2m': 14,
+        })
+    text = weather.format_now_text(forecast, 'tokyo', now)
+    assert '现在阴，14°C' in text
+
+
+def test_format_now_is_empty_when_current_is_three_hours_away():
+    import weather
+    now = datetime(2026, 12, 12, 18, tzinfo=CN_TZ)
+    forecast = _manual_forecast(
+        [],
+        current={
+            'time': now - timedelta(hours=3),
+            'weather_code': 3,
+            'temperature_2m': 14,
+        })
+    assert weather.format_now_text(forecast, 'tokyo', now) == ''
+
+
+def test_format_now_ignores_rain_hours_that_already_ended():
+    import weather
+    now = datetime(2026, 12, 12, 16, tzinfo=CN_TZ)
+    hourly = [_cn_slot(hour, 61, 9, 10) for hour in range(24)]
+    hourly[13]['precipitation_probability'] = 80
+    text = weather.format_now_text(_manual_forecast(hourly), 'tokyo', now)
+    assert '现在小雨，9°C' in text
+    assert '今天接下来：不太会下雨。' in text
+    assert '80' not in text
+    assert '下午' not in text

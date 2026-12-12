@@ -297,27 +297,77 @@ def day_summary(forecast, day):
     }
 
 
+def _conditions(code, temperature):
+    """Usable weather label and temperature, or None when either is missing."""
+    label = weather_label(code)
+    if label is None or temperature is None:
+        return None
+    return label, temperature
+
+
+def _hour_containing(forecast, moment):
+    for slot in forecast.get('hourly') or []:
+        start = slot.get('time')
+        if start is None or getattr(start, 'tzinfo', None) is None:
+            continue
+        if start <= moment < start + timedelta(hours=1):
+            return slot
+    return None
+
+
 def format_now_text(forecast, city, now) -> str:
-    """One short block for chat. Empty when the cache cannot support it."""
+    """One short block for chat. Empty when the cache cannot support it.
+
+    "Now" is the hourly slot that contains ``now``. A current observation is
+    only a fallback, and only when it is at most an hour old. The rain phrase
+    uses hours from that slot through the end of the China calendar day.
+    """
     if not isinstance(forecast, dict) or now is None:
         return ''
     info = CITIES.get(_normalize_city(city))
     if not info:
         return ''
-    current = forecast.get('current') or {}
-    label = weather_label(current.get('weather_code'))
-    temperature = current.get('temperature_2m')
-    if label is None or temperature is None:
-        return ''
     moment = _aware(now)
+    observed = None
+    slot = _hour_containing(forecast, moment)
+    if slot is not None:
+        observed = _conditions(slot.get('weather_code'), slot.get('temperature_2m'))
+    if observed is None:
+        current = forecast.get('current') or {}
+        current_time = current.get('time')
+        if (current_time is not None
+                and getattr(current_time, 'tzinfo', None) is not None
+                and abs(moment - current_time) <= timedelta(hours=1)):
+            observed = _conditions(
+                current.get('weather_code'), current.get('temperature_2m'))
+    if observed is None:
+        return ''
+    label, temperature = observed
     local = moment.astimezone(CN_TZ)
-    summary = day_summary(forecast, local.date())
-    upcoming = '不太会下雨'
-    if summary:
-        for name, title, _begin, end in _PERIODS:
-            if local.hour < end and summary[name] >= 50:
-                upcoming = f'{title}降雨概率{summary[name]}%'
+    day_end = local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    hour_start = moment.replace(minute=0, second=0, microsecond=0)
+    remaining = {name: [] for name, _title, _begin, _end in _PERIODS}
+    for item in forecast.get('hourly') or []:
+        start = item.get('time')
+        if start is None or getattr(start, 'tzinfo', None) is None:
+            continue
+        if start < hour_start or start >= day_end:
+            continue
+        probability = item.get('precipitation_probability')
+        if probability is None:
+            continue
+        clock = start.astimezone(CN_TZ)
+        if clock.date() != local.date():
+            continue
+        for name, _title, begin, end in _PERIODS:
+            if begin <= clock.hour < end:
+                remaining[name].append(int(probability))
                 break
+    upcoming = '不太会下雨'
+    for name, title, _begin, _end in _PERIODS:
+        if remaining[name] and max(remaining[name]) >= 50:
+            upcoming = f'{title}降雨概率{max(remaining[name])}%'
+            break
     return (
         f"【你所在城市此刻的天气（{info['name_cn']}，真实）】\n"
         f"现在{label}，{_temp_text(temperature)}°C。今天接下来：{upcoming}。\n"
