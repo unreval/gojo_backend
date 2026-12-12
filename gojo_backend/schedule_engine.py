@@ -148,6 +148,30 @@ def generate_daily_schedule(character_id, user_id, target_date=None, force=False
         main_city = other
         city_note = f'\n★ 今天角色{random.choice(["出差去了", "临时跑去了", "心血来潮去了"])}{city_names.get(other, other)},日程安排在那边。\n'
 
+    weather_block = ''
+    try:
+        from config import WEATHER_CHARACTERS
+        if str(character_id or '').strip().lower() in WEATHER_CHARACTERS:
+            import weather
+            from places_engine import CITIES
+            forecast = weather.get_forecast(main_city, allow_fetch=True)
+            summary = weather.day_summary(forecast, target_date) if forecast else None
+            if summary and main_city in CITIES:
+                city_cn = CITIES[main_city]['name_cn']
+                weather_block = (
+                    f"【当天天气（{city_cn}，真实预报）】\n"
+                    f"{summary['weather']}，最高{summary['max']}°C，最低{summary['min']}°C；"
+                    f"降雨概率：上午{summary['morning']}%，下午{summary['afternoon']}%，"
+                    f"晚上{summary['evening']}%。\n"
+                    '- 降雨概率 60% 以上的时段，少排户外散步、公园、参拜这类安排；'
+                    '真要出门，就写成下雨天会有的样子。\n'
+                    '- 天气只是背景，note 里偶尔提到就够，不要每段都提。\n'
+                    '- 不要编造预报里没有的天气。\n'
+                )
+    except Exception:
+        weather_block = ''
+    print(f'[schedule] {character_id} weather_block={"yes" if weather_block else "no"}')
+
     # Only resolver-verified candidates can become exact planned POIs.
     real_places = _fetch_real_places(main_city, character_id=character_id, user_id=user_id)
     places_block = _place_candidates_block(real_places)
@@ -169,7 +193,7 @@ def generate_daily_schedule(character_id, user_id, target_date=None, force=False
 {core_prompt}
 {rhythm_block}
 【低显著性季节方向】{season}
-{city_note}
+{weather_block}{city_note}
 {'今天是周末,安排可以更随性。' if is_weekend else '今天是工作日。'}
 {places_block}
 {responsibility_block}
@@ -273,6 +297,7 @@ def generate_daily_schedule(character_id, user_id, target_date=None, force=False
                 'source': 'daily_schedule_generation',
                 'stable_preference': False,
                 'visited_on_generation': False,
+                'city': main_city,
             })
 
         busy = [i for i in items if i['reply_state'] != db_schedule.REPLY_FREE]
