@@ -140,6 +140,13 @@ TTS_PROVIDER  = os.environ.get('TTS_PROVIDER', 'fish')
 # 不得由关系状态、认知状态或模型输出改写。
 CHANNEL_CAPABILITY = (os.getenv('CHANNEL_CAPABILITY', 'remote') or 'remote').strip().lower()
 
+# 真实天气只给生活在现实城市里的角色。minato 不在现实世界的城市里。
+WEATHER_CHARACTERS = frozenset(
+    part.strip().lower()
+    for part in (os.getenv('WEATHER_CHARACTERS', 'gojo,geto') or 'gojo,geto').split(',')
+    if part.strip()
+)
+
 CN_TZ = timezone(timedelta(hours=8))
 
 EMOTION_TAGS = {
